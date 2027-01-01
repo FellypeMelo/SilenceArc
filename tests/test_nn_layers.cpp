@@ -1,49 +1,18 @@
-#include "silence_arc/infrastructure/sycl_accelerator.h"
-#include "silence_arc/infrastructure/onednn_inference_engine.h"
-#include <vector>
+#include "silence_arc/df3_net.h"
+#include "silence_arc/sycl_engine.h"
+#include <cmath>
 #include <iostream>
-#include <filesystem>
+#include <vector>
 
-using namespace silence_arc::infrastructure;
+using silence_arc::infra::SyclEngine;
 
 int main() {
-    try {
-        std::cout << "[RUN] Basic Encoder Execution Test" << std::endl;
-        SYCLAccelerator accel;
-        if (!accel.initialize()) {
-            std::cerr << "Init failed" << std::endl;
-            return 1;
-        }
-        
-        std::cout << "[INFO] Initializing OneDNNInferenceEngine..." << std::endl;
-        OneDNNInferenceEngine engine(accel.get_queue(), accel.get_dnnl_engine(), accel.get_dnnl_stream());
-        
-        std::cout << "[INFO] Loading weights..." << std::endl;
-        // Resolve the weights dir relative to the repo root so the test works
-        // whether it runs from the source tree or the build/ subdirectory.
-        auto wpath = std::filesystem::current_path();
-        if (wpath.filename() == "build") wpath = wpath.parent_path();
-        wpath = wpath / "models" / "df3_weights";
-        if (!engine.load_weights(wpath.string())) {
-            std::cerr << "Weights load failed (looked in " << wpath.string() << ")" << std::endl;
-            return 1;
-        }
-
-        engine.test_gru_mapping();
-        
-        std::vector<float> dummy_erb(32, 1.0f);
-        std::vector<float> output_mask(32, 0.0f);
-        
-        std::cout << "[INFO] Calling infer_erb..." << std::endl;
-        engine.infer_erb(dummy_erb.data(), output_mask.data());
-        std::cout << "[PASS] Encoder inference finished." << std::endl;
-    } catch (const std::exception& e) {
-        std::cerr << "[FATAL] Exception: " << e.what() << std::endl;
-        return 1;
-    } catch (...) {
-        std::cerr << "[FATAL] Unknown exception" << std::endl;
-        return 1;
-    }
-    
+    SyclEngine eng;
+    if (!eng.Init()) { std::cerr << "Init failed" << std::endl; return 1; }
+    std::vector<float> erb(32, 0.5f), df(96 * 2, 0.1f), mask(32, 0.0f), coefs(960, 0.0f);
+    eng.net()->infer_host(erb.data(), df.data(), mask.data(), coefs.data());
+    for (float v : mask) if (!std::isfinite(v) || v < 0.0f || v > 1.0f) return 1;
+    for (float v : coefs) if (!std::isfinite(v)) return 1;
+    std::cout << "[PASS] Df3Net inference verified (fp16=" << eng.is_fp16_active() << ")." << std::endl;
     return 0;
 }

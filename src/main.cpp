@@ -1,165 +1,171 @@
-#include "silence_arc/infrastructure/ui_manager.h"
+#include "silence_arc/app_ui.h"
+#include "silence_arc/audio_engine.h"
+#include "silence_arc/domain/audio_metrics.h"
+#include "silence_arc/gpu_telemetry.h"
 #include "silence_arc/infrastructure/deep_filter_adapter.h"
-#include "silence_arc/infrastructure/sycl_noise_suppressor.h"
-#include "silence_arc/infrastructure/miniaudio_pipeline.h"
-#include "silence_arc/infrastructure/async_audio_pipeline.h"
-#include "silence_arc/infrastructure/miniaudio_device_manager.h"
-#include "silence_arc/infrastructure/sycl_accelerator.h"
-#include "silence_arc/infrastructure/sycl_telemetry_provider.h"
-#include "silence_arc/domain/audio_stream_buffer.h"
-#include <iostream>
-#include <filesystem>
-#include <windows.h>
-#include <thread>
+#include "silence_arc/infrastructure/wav_loader.h"
+#include "silence_arc/sycl_engine.h"
+#include <nlohmann/json.hpp>
 #include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <thread>
+#include <vector>
 
-int main() {
-    std::cout << "Starting Silence Arc..." << std::endl;
+using namespace silence_arc::infra;
+using json = nlohmann::json;
+using silence_arc::domain::AudioMetrics;
+using silence_arc::domain::INoiseSuppressor;
+using silence_arc::infrastructure::DeepFilterAdapter;
+using silence_arc::infrastructure::WavData;
+using silence_arc::infrastructure::WavLoader;
+using silence_arc::infrastructure::WavWriter;
 
-    bool sycl_available = false;
-    // Initialize SYCL Acceleration (Arc GPU)
-    if (sycl_init()) {
-        char dev_name[256];
-        sycl_get_device_name(dev_name, 256);
-        std::cout << "[SUCCESS] Hardware Acceleration enabled on: " << dev_name << std::endl;
-        sycl_available = true;
-    } else {
-        std::cout << "[WARN] Hardware Acceleration not available. Using CPU fallback." << std::endl;
+namespace {
+std::filesystem::path RepoRoot() { auto p = std::filesystem::current_path(); return p.filename() == "build" ? p.parent_path() : p; }
+int FindByName(const std::vector<AudioDevice>& devs, const std::string& name) {
+    for (size_t i = 0; i < devs.size(); ++i) if (devs[i].name == name) return static_cast<int>(i);
+    return -1;
+}
+std::unique_ptr<INoiseSuppressor> MakeSup(SyclEngine*& gpu_out, std::string& label) {
+    auto gpu = std::make_unique<SyclEngine>();
+    if (gpu->Init()) {
+        gpu_out = gpu.get();
+        label = (gpu->backend_name() == "level_zero" ? "Arc B580" : gpu->backend_name()) +
+                " · " + (gpu->is_fp16_active() ? "FP16" : "FP32") + (gpu->is_graph_active() ? " · Graph" : "");
+        return gpu;
+    }
+    auto cpu = std::make_unique<DeepFilterAdapter>();
+    cpu->Init((RepoRoot() / "DeepFilterNet" / "models" / "DeepFilterNet3_onnx.tar.gz").string());
+    gpu_out = nullptr; label = "CPU (tract)"; return cpu;
+}
+void LoadCfg(const std::filesystem::path& p, UIState& st) {
+    std::ifstream f(p); if (!f) return;
+    try {
+        auto j = json::parse(f);
+        st.noise_suppression_enabled = j.value("enabled", st.noise_suppression_enabled);
+        st.df_enabled = j.value("df", st.df_enabled);
+        st.pro_quality_enabled = j.value("pro", st.pro_quality_enabled);
+        st.hpf_enabled = j.value("hpf", st.hpf_enabled);
+        st.pf_beta = j.value("pf_beta", st.pf_beta);
+        st.lsnr_gate_db = j.value("lsnr_db", st.lsnr_gate_db);
+        st.input_gain_db = j.value("in_gain_db", st.input_gain_db);
+        st.output_boost_db = j.value("out_boost_db", st.output_boost_db);
+        st.suppression_limit_db = j.value("limit_db", st.suppression_limit_db);
+        st.speaker_limit_db = j.value("spk_limit_db", st.speaker_limit_db);
+        st.start_minimized = j.value("start_min", st.start_minimized);
+        st.transparency = j.value("alpha", st.transparency);
+        if (auto i = FindByName(st.input_devices, j.value("in_dev", "")); i >= 0) st.selected_input = i;
+        if (auto o = FindByName(st.output_devices, j.value("out_dev", "")); o >= 0) st.selected_output = o;
+        if (auto m = FindByName(st.output_devices, j.value("mon_dev", "")); m >= 0) st.selected_monitor = m;
+    } catch (...) {}
+}
+void SaveCfg(const std::filesystem::path& p, const UIState& st) {
+    auto name_of = [](const std::vector<AudioDevice>& d, int idx) { return (idx >= 0 && idx < static_cast<int>(d.size())) ? d[idx].name : ""; };
+    json j = {{"enabled", st.noise_suppression_enabled}, {"df", st.df_enabled}, {"pro", st.pro_quality_enabled},
+              {"hpf", st.hpf_enabled}, {"pf_beta", st.pf_beta}, {"lsnr_db", st.lsnr_gate_db},
+              {"in_gain_db", st.input_gain_db}, {"out_boost_db", st.output_boost_db},
+              {"limit_db", st.suppression_limit_db},
+              {"spk_limit_db", st.speaker_limit_db}, {"start_min", st.start_minimized}, {"alpha", st.transparency},
+              {"in_dev", name_of(st.input_devices, st.selected_input)},
+              {"out_dev", name_of(st.output_devices, st.selected_output)},
+              {"mon_dev", name_of(st.output_devices, st.selected_monitor)}};
+    std::ofstream f(p); if (f) f << j.dump(2);
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "--install-virtual-mic") == 0) return LaunchVirtualMicInstaller() ? 0 : 1;
+    SyclEngine* gpu = nullptr; std::string label;
+    auto sup = MakeSup(gpu, label);
+    const size_t hop = sup->GetFrameLength();
+
+    if (argc >= 2 && std::strcmp(argv[1], "--headless-check") == 0) {
+        std::vector<float> in(hop, 0.1f), out(hop, 0.0f);
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 100; ++i) sup->ProcessFrame(in.data(), out.data());
+        double avg = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 100.0;
+        std::cout << "[HEADLESS] backend=" << (gpu && gpu->backend_name() == "level_zero" ? "Level-Zero V2" : label)
+                  << (gpu && gpu->is_graph_active() ? " | Graph" : "") << " device=" << (gpu ? gpu->device_name() : "CPU")
+                  << " avg_ms=" << avg << std::endl;
+        return 0;
+    }
+    if (argc >= 4 && std::strcmp(argv[1], "--denoise-wav") == 0) {
+        WavData w; if (!WavLoader::Load(argv[2], w)) return 1;
+        std::vector<float> out(w.samples.size(), 0.0f); size_t fr = 0;
+        auto t0 = std::chrono::steady_clock::now();
+        for (size_t i = 0; i + hop <= w.samples.size(); i += hop, ++fr) sup->ProcessFrame(&w.samples[i], &out[i]);
+        double avg = fr ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / fr : 0.0;
+        float red = AudioMetrics::CalculateDbReduction(w.samples, out); w.samples = std::move(out);
+        if (!WavWriter::Save(argv[3], w)) return 1;
+        std::cout << "[DENOISE] backend=" << label << " frames=" << fr << " avg_ms=" << avg << " db_red=" << red << std::endl;
+        return 0;
     }
 
-    silence_arc::infrastructure::UIManager ui;
-    if (!ui.Init("Silence Arc", 400, 600)) {
-        std::cerr << "Failed to initialize UI." << std::endl;
-        return 1;
-    }
+    auto cfg_path = RepoRoot() / "config.json";
+    AppUI ui; if (!ui.Init("SilenceArc", 460, 710)) return 1;
+    ui.GetState().backend_label = gpu ? "Intel Arc" : "CPU";
+    GpuTelemetry tel(gpu ? gpu->device() : nullptr);
+    AudioEngine audio, spk_audio;
+    std::unique_ptr<INoiseSuppressor> spk_sup; SyclEngine* spk_gpu = nullptr;
 
-    silence_arc::infrastructure::SyclTelemetryProvider telemetry_provider;
+    auto refresh = [&]() {
+        auto& st = ui.GetState();
+        audio.EnumerateDevices(st.input_devices, st.output_devices);
+        st.virtual_mic = FindVirtualMicSink(st.output_devices);
+        if (st.selected_input < 0 && !st.input_devices.empty()) st.selected_input = 0;
+        if (st.virtual_mic.sink_idx >= 0) st.selected_output = st.virtual_mic.sink_idx;
+        else if (st.selected_output < 0 && !st.output_devices.empty()) st.selected_output = 0;
+        if (st.selected_monitor < 0) st.selected_monitor = FindDefaultMonitorDevice(st.output_devices);
+    };
+    refresh(); LoadCfg(cfg_path, ui.GetState()); ui.SetTransparency(ui.GetState().transparency);
 
-    std::unique_ptr<silence_arc::domain::INoiseSuppressor> suppressor;
-    
-    if (sycl_available) {
-        suppressor = std::make_unique<silence_arc::infrastructure::SyclNoiseSuppressor>();
-        std::cout << "[INFO] Using Native SYCL Noise Suppressor." << std::endl;
-    } else {
-        suppressor = std::make_unique<silence_arc::infrastructure::DeepFilterAdapter>();
-        std::cout << "[INFO] Using DeepFilterNet CPU Adapter (Rust)." << std::endl;
-    }
-
-    auto path = std::filesystem::current_path();
-    if (path.filename() == "build") {
-        path = path.parent_path();
-    }
-    auto model_path = path / "DeepFilterNet" / "models" / "DeepFilterNet3_onnx.tar.gz";
-    
-    if (!suppressor->Init(model_path.string())) {
-        std::cerr << "Failed to initialize suppressor implementation." << std::endl;
-    }
-
-    silence_arc::infrastructure::MiniaudioDeviceManager::EnumerateDevices(ui.GetState());
-
-    silence_arc::domain::AudioStreamBuffer in_buffer;
-    silence_arc::domain::AudioStreamBuffer out_buffer;
-    size_t frame_size = suppressor->GetFrameLength();
-
-    // The heavy per-frame work (GPU/NN inference) runs on this dedicated
-    // TIME_CRITICAL worker thread, NOT on the real-time audio device callback.
-    // Its lifetime spans all of main(), independent of device Start/Stop cycles.
-    silence_arc::infrastructure::AsyncAudioPipeline async;
-    async.SetProcessCallback([&](const silence_arc::domain::AudioBuffer& frame_in,
-                                 silence_arc::domain::AudioBuffer& frame_out) {
-        auto start_time = std::chrono::steady_clock::now();
-
-        frame_out.data.resize(frame_in.data.size());
-        // enable/limit are written by the UI thread; a torn read of a bool/float
-        // is benign here (worst case one frame uses the previous setting).
-        if (ui.GetState().noise_suppression_enabled) {
-            suppressor->SetAttenuationLimit(ui.GetState().suppression_limit_db);
-            suppressor->ProcessFrame(frame_in.data.data(), frame_out.data.data());
-        } else {
-            frame_out.data = frame_in.data; // Pass-through
-        }
-
-        auto end_time = std::chrono::steady_clock::now();
-        auto process_duration = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time);
-        telemetry_provider.SetProcessingLatency(process_duration.count() / 1000.0f);
-        ui.UpdateSignalLevels(0.5f, 0.5f, ui.GetState().noise_suppression_enabled ? 10.0f : 0.0f);
-    });
-    async.Start();
-
-    silence_arc::infrastructure::MiniaudioPipeline pipeline;
-    // The device callback is now a thin, non-blocking shim: frame the input, hand
-    // whole frames to the async worker, and drain whatever the worker has already
-    // finished back to the device. Never calls ProcessFrame on the audio thread.
-    pipeline.SetProcessCallback([&](const silence_arc::domain::AudioBuffer& input, silence_arc::domain::AudioBuffer& output) {
-        in_buffer.Push(input.data.data(), input.data.size());
-
-        while (in_buffer.Available() >= frame_size) {
-            silence_arc::domain::AudioBuffer frame;
-            frame.data.resize(frame_size);
-            in_buffer.Pop(frame.data.data(), frame_size);
-            async.PushInput(frame);
-        }
-
-        // Collect frames the worker finished (from earlier callbacks).
-        silence_arc::domain::AudioBuffer done;
-        while (async.PopOutput(done)) {
-            out_buffer.Push(done.data.data(), done.data.size());
-        }
-
-        // Emit exactly what miniaudio requested; short-fall stays zero-filled.
-        size_t requested_size = output.data.size();
-        size_t available_out = out_buffer.Available();
-        size_t push_size = (requested_size < available_out) ? requested_size : available_out;
-        if (push_size > 0) {
-            out_buffer.Pop(output.data.data(), push_size);
-        }
-    });
-
-    // Initial signal level update
-    ui.UpdateSignalLevels(0.0f, 0.0f, 0.0f);
-
-    int current_input_idx = -1;
-    int current_output_idx = -1;
-
-    // Main loop
-    while (!ui.ShouldClose()) {
-        ui.BeginFrame();
-        
-        auto& state = ui.GetState();
-
-        // Detect and handle device changes
-        if (state.selected_input_device != current_input_idx || 
-            state.selected_output_device != current_output_idx) {
-            
-            if (state.selected_input_device >= 0 && state.selected_output_device >= 0) {
-                std::cout << "Audio device change detected. Selected Input: " 
-                          << state.input_devices[state.selected_input_device].name 
-                          << ", Output: " << state.output_devices[state.selected_output_device].name << std::endl;
-                
-                pipeline.Stop(); // Explicitly stop before starting new devices
-                in_buffer.Reset();
-                out_buffer.Reset();
-
-                if (pipeline.Start(std::to_string(state.selected_input_device), 
-                                   std::to_string(state.selected_output_device))) {
-                    current_input_idx = state.selected_input_device;
-                    current_output_idx = state.selected_output_device;
-                }
+    audio.SetProcessFn([&](const float* in, float* out, size_t n) {
+        auto t0 = std::chrono::steady_clock::now(); auto& st = ui.GetState();
+        if (st.noise_suppression_enabled) {
+            sup->SetAttenuationLimit(st.suppression_limit_db);
+            sup->SetDeepFilteringEnabled(st.df_enabled);
+            if (gpu) {
+                gpu->SetPostFilterBeta(st.pro_quality_enabled ? st.pf_beta : 0.0f);
+                gpu->SetLsnrGateThreshold(st.pro_quality_enabled ? st.lsnr_gate_db : -100.0f);
+                gpu->SetHighPassEnabled(st.pro_quality_enabled && st.hpf_enabled);
+                gpu->SetInputGainDb(st.input_gain_db);
+                gpu->SetOutputBoostDb(st.output_boost_db);
             }
+            sup->ProcessFrame(in, out);
         }
+        else std::memcpy(out, in, n * 4);
+        tel.SetLatencies(std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count(), audio.e2e_latency_ms());
+        tel.SetFramesDropped(audio.frames_dropped());
+        std::vector<float> vi(in, in + n), vo(out, out + n);
+        ui.UpdateSignalLevels(AudioMetrics::CalculateRMS(vi), AudioMetrics::CalculateRMS(vo), AudioMetrics::CalculateDbReduction(vi, vo));
+    });
 
-        // Update telemetry from live provider
-        ui.UpdateTelemetry(telemetry_provider.GetLatestData());
-
-        ui.Render();
-        ui.EndFrame();
-        
-        std::this_thread::sleep_for(std::chrono::milliseconds(16)); // ~60 FPS
+    int cur_in = -1, cur_out = -1, spk_in = -1, spk_out = -1;
+    while (!ui.ShouldClose()) {
+        ui.BeginFrame(); auto& st = ui.GetState();
+        if (st.request_install_vmic) { st.request_install_vmic = false; LaunchVirtualMicInstaller(); }
+        if (st.request_refresh_devices) { st.request_refresh_devices = false; refresh(); }
+        int eff_out = st.monitor_self_enabled ? st.selected_monitor : st.selected_output;
+        if ((st.selected_input != cur_in || eff_out != cur_out) && st.selected_input >= 0 && eff_out >= 0)
+            if (audio.StartDevice(st.selected_input, eff_out)) { cur_in = st.selected_input; cur_out = eff_out; }
+        if (st.speaker_denoise_enabled && st.selected_spk_in >= 0 && st.selected_spk_out >= 0) {
+            if (!spk_sup) {
+                std::string tmp; spk_sup = MakeSup(spk_gpu, tmp);
+                spk_audio.SetProcessFn([&](const float* in, float* out, size_t) {
+                    spk_sup->SetAttenuationLimit(ui.GetState().speaker_limit_db); spk_sup->ProcessFrame(in, out);
+                });
+            }
+            if (st.selected_spk_in != spk_in || st.selected_spk_out != spk_out)
+                if (spk_audio.StartDevice(st.selected_spk_in, st.selected_spk_out)) { spk_in = st.selected_spk_in; spk_out = st.selected_spk_out; }
+        } else if (spk_audio.IsDeviceRunning()) { spk_audio.StopDevice(); spk_audio.StopWorker(); spk_sup.reset(); spk_in = spk_out = -1; }
+        ui.UpdateTelemetry(tel.GetLatest()); ui.Render(); ui.EndFrame();
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
     }
-
-    pipeline.Stop();
-    async.Stop();
-    ui.Shutdown();
-
+    SaveCfg(cfg_path, ui.GetState());
+    spk_audio.StopDevice(); spk_audio.StopWorker(); audio.StopDevice(); audio.StopWorker(); ui.Shutdown();
     return 0;
 }

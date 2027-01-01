@@ -1,155 +1,89 @@
-// Backend parity / quality test.
-//
-// Replaces the old pure-tone "signal preservation" test, which asserted an
-// unreachable MSE < 1e-4 on a synthetic two-tone signal. That was an invalid
-// oracle: DeepFilterNet3 is a *speech* enhancer -- it legitimately suppresses
-// pure tones (they are not speech), so no correct implementation preserves them,
-// and even the CPU reference only reaches MSE ~0.004 on that signal.
-//
-// This test instead validates the two backends on real speech samples:
-//   1. Both suppress a noisy sample far more than a clean one (denoising works).
-//   2. Neither destroys clean speech (energy is largely preserved).
-//   3. SYCL and CPU agree in direction (both denoise; SYCL is allowed to be more
-//      aggressive), which is the meaningful parity guarantee.
-//
-// The SYCL cases GTEST_SKIP() when no SYCL device is available so the suite still
-// runs on CI hosts without an Arc GPU.
 #include <gtest/gtest.h>
-
 #include "silence_arc/domain/audio_metrics.h"
 #include "silence_arc/infrastructure/deep_filter_adapter.h"
 #include "silence_arc/infrastructure/wav_loader.h"
-
+#include "silence_arc/sycl_engine.h"
 #include <filesystem>
 #include <string>
 #include <vector>
 
-extern "C" {
-    bool sycl_init();
-    void sycl_process(const float* in, float* out, size_t n);
-    void sycl_reset();
-}
-
-namespace silence_arc {
-namespace testing {
-
-using infrastructure::DeepFilterAdapter;
-using infrastructure::WavData;
-using infrastructure::WavLoader;
-using domain::AudioMetrics;
+using silence_arc::domain::AudioMetrics;
+using silence_arc::infra::SyclEngine;
+using silence_arc::infrastructure::DeepFilterAdapter;
+using silence_arc::infrastructure::WavData;
+using silence_arc::infrastructure::WavLoader;
 
 namespace {
 constexpr size_t kHop = 480;
-
 std::filesystem::path RepoRoot() {
     auto p = std::filesystem::current_path();
-    if (p.filename() == "build") p = p.parent_path();
-    return p;
+    return p.filename() == "build" ? p.parent_path() : p;
 }
-
 bool LoadSample(const std::string& name, WavData& out) {
     return WavLoader::Load((RepoRoot() / "tests" / "samples" / name).string(), out);
 }
-
 std::string ModelPath() {
     return (RepoRoot() / "DeepFilterNet" / "models" / "DeepFilterNet3_onnx.tar.gz").string();
 }
-
-// dB energy reduction of `in` -> `out`, ignoring the first frames (warm-up).
-float DbReduction(const std::vector<float>& in, const std::vector<float>& out) {
-    const size_t skip = kHop * 8;
-    std::vector<float> a(in.begin() + std::min(skip, in.size()), in.end());
-    std::vector<float> b(out.begin() + std::min(skip, out.size()), out.end());
-    return AudioMetrics::CalculateDbReduction(a, b);
+float DbRed(const std::vector<float>& in, const std::vector<float>& out) {
+    size_t skip = std::min(kHop * 8, in.size());
+    return AudioMetrics::CalculateDbReduction({in.begin() + skip, in.end()}, {out.begin() + skip, out.end()});
 }
-
-std::vector<float> RunSycl(const std::vector<float>& in) {
+std::vector<float> RunSycl(SyclEngine& eng, const std::vector<float>& in) {
     std::vector<float> out(in.size(), 0.0f);
-    sycl_reset();
-    for (size_t i = 0; i + kHop <= in.size(); i += kHop) {
-        sycl_process(&in[i], &out[i], kHop);
-    }
+    eng.Reset();
+    for (size_t i = 0; i + kHop <= in.size(); i += kHop) eng.ProcessFrame(&in[i], &out[i]);
     return out;
 }
-
 std::vector<float> RunCpu(DeepFilterAdapter& cpu, const std::vector<float>& in) {
     std::vector<float> out(in.size(), 0.0f);
-    for (size_t i = 0; i + kHop <= in.size(); i += kHop) {
-        cpu.ProcessFrame(&in[i], &out[i]);
-    }
+    for (size_t i = 0; i + kHop <= in.size(); i += kHop) cpu.ProcessFrame(&in[i], &out[i]);
     return out;
 }
-}  // namespace
+} // namespace
 
-class BackendParityTest : public ::testing::Test {
-protected:
-    static bool sycl_available;
-    static void SetUpTestSuite() { sycl_available = sycl_init(); }
-};
-bool BackendParityTest::sycl_available = false;
+TEST(BackendParityTest, SyclDenoisesNoiseMoreThanSpeech) {
+    SyclEngine eng;
+    if (!eng.Init()) GTEST_SKIP() << "No SYCL device available.";
+    WavData clean, low, noisy;
+    ASSERT_TRUE(LoadSample("No-Noise.wav", clean));
+    ASSERT_TRUE(LoadSample("Low-Noise.wav", low));
+    ASSERT_TRUE(LoadSample("High-Noise.wav", noisy));
 
-// The SYCL backend must suppress the noisy sample clearly more than the clean one.
-TEST_F(BackendParityTest, SyclDenoisesNoiseMoreThanSpeech) {
-    if (!sycl_available) GTEST_SKIP() << "No SYCL device available.";
+    float c_red = DbRed(clean.samples, RunSycl(eng, clean.samples));
+    float l_red = DbRed(low.samples, RunSycl(eng, low.samples));
+    float n_red = DbRed(noisy.samples, RunSycl(eng, noisy.samples));
+    std::cout << "[SYCL] clean=" << c_red << " dB low=" << l_red << " dB noisy=" << n_red << " dB" << std::endl;
 
+    EXPECT_LT(c_red, 6.0f);
+    EXPECT_GT(n_red, 6.0f);
+    EXPECT_GT(n_red, c_red + 4.0f);
+}
+
+TEST(BackendParityTest, CpuDenoisesNoiseMoreThanSpeech) {
+    DeepFilterAdapter cpu;
+    ASSERT_TRUE(cpu.Init(ModelPath()));
     WavData clean, noisy;
     ASSERT_TRUE(LoadSample("No-Noise.wav", clean));
     ASSERT_TRUE(LoadSample("High-Noise.wav", noisy));
-
-    float clean_red = DbReduction(clean.samples, RunSycl(clean.samples));
-    float noisy_red = DbReduction(noisy.samples, RunSycl(noisy.samples));
-
-    std::cout << "[SYCL] clean reduction=" << clean_red << " dB, noisy reduction="
-              << noisy_red << " dB" << std::endl;
-
-    // Clean speech is largely preserved (not destroyed).
-    EXPECT_LT(clean_red, 6.0f);
-    // Noisy sample is meaningfully attenuated...
-    EXPECT_GT(noisy_red, 6.0f);
-    // ...and clearly more than clean speech.
-    EXPECT_GT(noisy_red, clean_red + 4.0f);
+    float c_red = DbRed(clean.samples, RunCpu(cpu, clean.samples));
+    ASSERT_TRUE(cpu.Init(ModelPath()));
+    float n_red = DbRed(noisy.samples, RunCpu(cpu, noisy.samples));
+    std::cout << "[CPU] clean=" << c_red << " dB noisy=" << n_red << " dB" << std::endl;
+    EXPECT_LT(c_red, 6.0f);
+    EXPECT_GT(n_red, c_red + 1.5f);
 }
 
-// The CPU reference must show the same qualitative behaviour.
-TEST_F(BackendParityTest, CpuDenoisesNoiseMoreThanSpeech) {
+TEST(BackendParityTest, BackendsAgreeInDirection) {
+    SyclEngine eng;
+    if (!eng.Init()) GTEST_SKIP() << "No SYCL device available.";
     DeepFilterAdapter cpu;
     ASSERT_TRUE(cpu.Init(ModelPath()));
-
-    WavData clean, noisy;
-    ASSERT_TRUE(LoadSample("No-Noise.wav", clean));
-    ASSERT_TRUE(LoadSample("High-Noise.wav", noisy));
-
-    float clean_red = DbReduction(clean.samples, RunCpu(cpu, clean.samples));
-    cpu.Init(ModelPath());  // reset RNN state between files
-    float noisy_red = DbReduction(noisy.samples, RunCpu(cpu, noisy.samples));
-
-    std::cout << "[CPU] clean reduction=" << clean_red << " dB, noisy reduction="
-              << noisy_red << " dB" << std::endl;
-
-    EXPECT_LT(clean_red, 6.0f);
-    EXPECT_GT(noisy_red, clean_red + 1.5f);
-}
-
-// Both backends agree in direction: each suppresses the noisy sample.
-TEST_F(BackendParityTest, BackendsAgreeInDirection) {
-    if (!sycl_available) GTEST_SKIP() << "No SYCL device available.";
-
-    DeepFilterAdapter cpu;
-    ASSERT_TRUE(cpu.Init(ModelPath()));
-
     WavData noisy;
     ASSERT_TRUE(LoadSample("High-Noise.wav", noisy));
-
-    float sycl_red = DbReduction(noisy.samples, RunSycl(noisy.samples));
-    float cpu_red = DbReduction(noisy.samples, RunCpu(cpu, noisy.samples));
-
-    std::cout << "[PARITY] noisy reduction SYCL=" << sycl_red << " dB, CPU=" << cpu_red
-              << " dB" << std::endl;
-
-    // Both remove noise (positive reduction, > 3 dB is a comfortable floor).
-    EXPECT_GT(sycl_red, 3.0f);
-    EXPECT_GT(cpu_red, 3.0f);
+    float s_red = DbRed(noisy.samples, RunSycl(eng, noisy.samples));
+    float c_red = DbRed(noisy.samples, RunCpu(cpu, noisy.samples));
+    std::cout << "[PARITY] SYCL=" << s_red << " dB CPU=" << c_red << " dB" << std::endl;
+    EXPECT_GT(s_red, 3.0f);
+    EXPECT_GT(c_red, 3.0f);
 }
-
-}  // namespace testing
-}  // namespace silence_arc

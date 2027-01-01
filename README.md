@@ -5,195 +5,88 @@
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 ![C++](https://img.shields.io/badge/C%2B%2B-20-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)
-![Status](https://img.shields.io/badge/status-alpha-orange)
+![GPU](https://img.shields.io/badge/GPU-Intel%20Arc%20(SYCL%20%2F%20Level--Zero%20V2)-0071C5)
 
-A native C++20 real-time noise-suppression engine that runs the DeepFilterNet3 speech-enhancement model directly on Intel Arc GPUs via SYCL and oneDNN, with no OpenVINO or ONNX Runtime in the path.
+Real-time **DeepFilterNet3** neural noise suppression running **100% GPU-resident** on Intel Arc GPUs via **SYCL Command Graph**, **Level-Zero V2**, **oneDNN**, and **oneMKL** — no OpenVINO, no ONNX Runtime.
 
-## Contents
+> **Think RTX Voice / NVIDIA Broadcast, built natively for Intel Arc.**
 
-- [What it is](#what-it-is)
-- [Why it exists](#why-it-exists)
-- [Architecture](#architecture)
-- [Quickstart](#quickstart)
-- [Verified results](#verified-results)
-- [Testing](#testing)
-- [Project layout](#project-layout)
-- [Known limitations](#known-limitations)
-- [Roadmap](#roadmap)
-- [Documentation](#documentation)
-- [Contributing](#contributing)
-- [License](#license)
-- [Author](#author)
+![SilenceArc Demo](./docs/media/silencearc_demo.gif)
 
-## What it is
+## Verified Benchmarks — Intel Arc B580
 
-SilenceArc is a Windows desktop application that captures microphone audio via WASAPI/ASIO, runs it through the DeepFilterNet3 neural noise-suppression model, and plays back the cleaned signal — with a Dear ImGui interface showing live GPU utilization, processing latency, and signal levels.
+Measured with `build\PipelineLatencyBench.exe` (warmup ≥ 2,000 frames & ≥ 3 s, 10,000 measured frames, 48 kHz / 480-sample hop = 10 ms real-time budget):
 
-Two interchangeable backends implement the same domain interface (`INoiseSuppressor`), selected at runtime:
+| Build | Backend | Graph | `avg` | `p50` | `p99` | `max` | `RTF` | Speedup |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| Baseline (`master` `2129d83`) | default | OFF | 3.863 ms | 4.232 ms | 4.850 ms | 6.202 ms | 0.3863 | 1.0× |
+| Local before (`master` `07d6666`) | default | OFF | 2.593 ms | 2.422 ms | 4.349 ms | 33.547 ms | 0.2593 | 1.5× |
+| **Turbo (raw DF3, FP32)** | Level-Zero V2 | **ON** | **0.257 ms** | **0.246 ms** | **0.350 ms** | **0.653 ms** | **0.0257** | **15.0×** |
+| **Turbo (Qualidade Pro, FP32)** | Level-Zero V2 | **ON** | **0.297 ms** | **0.279 ms** | **0.473 ms** | **0.826 ms** | **0.0297** | **13.0×** |
 
-- **GPU path** (`SyclNoiseSuppressor`): STFT/ISTFT, ERB/DF feature extraction, and the DeepFilterNet3 encoder/decoders run as SYCL kernels and oneDNN primitives directly on Intel Arc hardware, using Unified Shared Memory for zero-copy buffers.
-- **CPU fallback** (`DeepFilterAdapter`): calls into a vendored, locally-modified build of [Rikorose's DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) Rust workspace (`tract`/ONNX inference) through a C ABI.
+- **Process VRAM (DXGI `IDXGIAdapter3`):** **`~106 MB`** (< 0.9% of 12 GB on Arc B580) · `0 MB` delta across 10× lifecycle create/destroy · `0.31 MB` across 60,000-frame soak.
+- **CPU Fallback:** `DeepFilterAdapter` (`df.dll`, vendored Rust/`tract`) remains available automatically when no Arc GPU is present.
 
-## Why it exists
+## What's Inside
 
-Most consumer noise-suppression tools reach the GPU through a generic inference runtime (OpenVINO, ONNX Runtime, DirectML). SilenceArc instead writes the inference and DSP path directly against SYCL and oneDNN. The motivation is architectural control, not a claim that this is the only way to do it: owning the SYCL queue lets custom kernels for STFT/ISTFT and TNC↔NCHW tensor-layout permutation be interleaved with oneDNN's neural primitives without extra host round-trips, which oneDNN's own GPU `reorder` primitive cannot do efficiently for the layouts DeepFilterNet3 needs. The full reasoning is in [docs/en/PHILOSOPHY.md](./docs/en/PHILOSOPHY.md) and [docs/en/adr/001-model-selection.md](./docs/en/adr/001-model-selection.md).
+- **Single SYCL Command Graph (`SyclEngine` + `Df3Net`):**
+  - BatchNorm folding (eliminates 15 BN primitives & 60 buffers).
+  - oneDNN post-ops fusion (`Conv`/`GroupedLinear` + `ReLU`/`Sigmoid`/`BinaryAdd`).
+  - Zero-cost `NCHW↔TNC` views (`N=1, T=1`).
+  - GPU-resident STFT/ISTFT, ERB/DF EMA normalization, and rolling `c0_history` — **1 submission & 1 `.wait()` per frame**.
+- **Qualidade Pro (near-zero overhead):**
+  - Official DF3 perceptual post-filter (`pf_beta`).
+  - Neural Local SNR soft-gate via `enc.lsnr_fc` (120 ms hangover + smooth release, -40 dB floor).
+  - 95 Hz 2nd-order Butterworth high-pass filter (-12 dB/oct, fan/desk rumble removal).
+  - Chronological DF3 FIR & phase-aligned `X(t-2)` ERB mask, post-filter, and dry mix (matches `tract.rs`).
+  - Safe silence-freeze (`-100 dBFS`) & EMA floors (`erb_mean [-90, 0]`, `df_var >= 1e-4`) so long silence never cuts out quiet microphones.
+  - Input Pre-Gain (`0..+24 dB`) & Output **Sound Booster** (`0..+24 dB`) with smooth soft-limiter (`±0.98`).
+- **Broadcast-style UI & Virtual Mic:**
+  - `Segoe UI` dark Intel Arc interface with presets (`Suave` / `Equilibrado` / `Forte`).
+  - **`Ouvir minha voz (Teste A/B)`** live headphone monitoring.
+  - **1-click VB-Cable Virtual Mic** installer (`Instalar Mic Virtual (1 clique)`) + auto-detection (`CABLE Input` → `CABLE Output` in Discord/OBS/Meet). No Test Signing, Secure Boot stays ON.
+  - Optional **2nd channel** for cleaning incoming call audio.
+  - Automatic `config.json` persistence & system tray mode.
+- **CLI Modes:**
+  - `.\run.bat --headless-check`
+  - `.\run.bat --denoise-wav input.wav output.wav`
+  - `.\run.bat --install-virtual-mic`
+  - Env overrides: `SILENCEARC_FP16=1`, `SILENCEARC_NO_GRAPH=1`, `SILENCEARC_VERBOSE=1`.
 
-## Architecture
+## Quickstart (Windows)
 
-Clean Architecture, two tiers (see [ADR-002](./docs/en/adr/002-two-tier-noise-suppression-abstraction.md) for the full rationale):
+**Prebuilt Release:** Download `SilenceArc-v0.1-win64-intel-arc.zip` from [v0.1.0 Release](https://github.com/FellypeMelo/SilenceArc/releases/tag/v0.1.0), extract, and run `.\run.bat` (requires Intel oneAPI runtime + Intel Arc driver).
 
-- **Tier 1** — the domain seam: `INoiseSuppressor`, implemented by `SyclNoiseSuppressor` (GPU) and `DeepFilterAdapter` (CPU), chosen at runtime in `main.cpp`.
-- **Tier 2** — private to the GPU backend: DSP (`SYCLAccelerator`) is split from neural inference (`OneDNNInferenceEngine`), both driven off a single in-order USM SYCL queue.
+**Prerequisites (Build from source):** Intel Arc GPU, Intel oneAPI Base Toolkit (2024.0+, tested on 2026.1), Level Zero SDK, Visual Studio Build Tools / Community (CMake + Ninja).
 
-A dedicated `THREAD_PRIORITY_TIME_CRITICAL` worker (`AsyncAudioPipeline`) runs `INoiseSuppressor::ProcessFrame` off the WASAPI audio callback, using bounded drop-oldest queues so heavy GPU/NN work never blocks the real-time thread.
-
-```mermaid
-graph TD
-    A[Mic input - WASAPI/ASIO] --> B[MiniaudioPipeline callback: thin shim]
-    B -- push frame --> C[AsyncAudioPipeline queue]
-    C --> D[TIME_CRITICAL worker thread]
-    D --> E{INoiseSuppressor - selected at runtime}
-    E -- GPU backend --> F[SyclNoiseSuppressor]
-    E -- CPU fallback --> G[DeepFilterAdapter]
-    F --> H[SYCLAccelerator: STFT/ISTFT + ERB/DF features]
-    H --> I[OneDNNInferenceEngine: Encoder + ERB/DF decoders]
-    I -- USM zero-copy --> J[Intel Arc GPU]
-    G -- C ABI --> K[Rust libDF / tract]
-    F --> L[Output queue]
-    G --> L
-    L -- drained by shim --> B
-    B --> M[Speaker output]
-```
-
-More detail: [docs/en/ARCHITECTURE.md](./docs/en/ARCHITECTURE.md) (full data-flow diagram) and [docs/en/ENGINE.md](./docs/en/ENGINE.md) (weight mapping, memory layouts, USM).
-
-## Quickstart
-
-These steps are exactly what `docs/en/SETUP.md` documents; nothing here is aspirational.
-
-**Prerequisites**
-
-- An Intel Arc GPU (Alchemist/A-series or Battlemage/B-series).
-- [Intel oneAPI Base Toolkit](https://www.intel.com/content/www/us/en/developer/tools/oneapi/base-toolkit.html) 2024.0+, for the `icx` compiler, oneDNN, and oneMKL.
-- CMake 3.20+ and Ninja.
-- The [Level Zero SDK](https://github.com/oneapi-src/level-zero) — `CMakeLists.txt` searches `C:/Program Files/LevelZeroSDK/*` by default and fails the configure step with a `FATAL_ERROR` if it isn't found; point `SILENCE_ARC_LEVEL_ZERO_ROOT` at your install if it's elsewhere.
-- Rust, only if you intend to modify the vendored DeepFilterNet core and rebuild `df.dll` yourself.
-
-**Build**
-
-```bash
+```powershell
 git clone https://github.com/FellypeMelo/SilenceArc.git
 cd SilenceArc
 
-# Initialize the oneAPI environment (compiler, oneDNN, oneMKL on PATH)
-.\setup_intel.bat
+# Build Release + run all 18 tests
+.\scripts\build.ps1 -Config Release -RunTests
 
-mkdir build
-cd build
-cmake -G "Ninja" -DCMAKE_CXX_COMPILER=icx -DCMAKE_C_COMPILER=icx ..
-cmake --build . --config Release
-```
-
-`CMakeLists.txt` copies the committed `df.dll` next to the build output automatically as a post-build step of the `silence_arc_infra` target — see [Known limitations](#known-limitations) below for why that binary is committed at all.
-
-**Run**
-
-```bash
-cd ..
+# Launch (auto-configures oneAPI DLL PATH)
 .\run.bat
 ```
 
-`run.bat` looks for `build/silence_arc.exe` and launches it, or prints an error asking you to build first.
+## Live Setup (Discord / OBS / Meet)
+1. Launch `.\run.bat`.
+2. Click **`Instalar Mic Virtual (1 clique)`** (installs signed `VB-Audio Virtual Cable` via `winget`), then **`Ja instalei - Atualizar`**.
+3. Select **`CABLE Output (VB-Audio Virtual Cable)`** as your microphone in Discord, OBS, Teams, or Meet.
 
-**Verify the GPU path**
+## Verification
 
-```bash
-.\build\test_nn_layers.exe
-```
+18/18 CTest targets pass on Intel Arc B580 with **0 compiler warnings** (`-Wall -Wextra`):
+- `GpuDirectTest` (enforces `level_zero` + Arc GPU + Command Graph + `0` determinism diff)
+- `KernelCorrectnessTest` (raw DF3 golden `max_abs = 6.04e-07`, `rmse = 3.07e-08`)
+- `E2EProductionAudioTest` (4-noise × 5-SNR matrix, 7 non-aligned WASAPI chunk sizes, control transitions, group delay `30 ms`, Pro Quality, 30 s silence recovery, Sound Booster soft-limiter)
+- `E2EProductionReliabilityTest` (real CLI subprocess E2E, Graph vs Eager `max_abs = 0`, FP16 vs FP32 `rmse = 1e-5`, 10× lifecycle VRAM leak `0 MB`, 25× chaos start/stop, 5 s RT GPU-in-the-loop `dropped = 0`, `p99 < 1 ms`)
+- `GpuStressTest` (60,000-frame / 10-min audio soak + pathological inputs + DXGI VRAM leak check)
+- `PipelineLatencyBench`, `BackendParityTest`, `AudioEngineTest`, `AttenuationLimitTest`, `AudioMetricsTest`, etc.
 
-This loads the 133 exported DeepFilterNet3 weight tensors and runs one inference pass on your Arc GPU; a successful run prints `[INFO] SYCL Initialized on: Intel(R) Arc(TM) ...`.
-
-## Verified results
-
-Two claims are directly checkable in this repository and were verified against the checked-out source, not taken from documentation:
-
-- **133 weight tensors.** `models/df3_weights/` contains exactly 133 `.bin` tensor files plus `metadata.json`, matching the DeepFilterNet3 encoder/ERB-decoder/DF-decoder topology described in [docs/en/ENGINE.md](./docs/en/ENGINE.md).
-- **14 registered tests.** `CMakeLists.txt` registers exactly 14 `add_test()` entries — 7 built on GoogleTest (fetched via CMake `FetchContent`) and 7 as small custom executables with no test framework. Three of those seven (`SYCLDiscoveryTest`, `GPUBridgeTest`, `KernelCorrectnessTest`) share a bespoke header-only assertion harness, `tests/sycl_test_harness.h`; the other four (`BenchmarkHarnessTest`, `UIManagerTest`, `NNLayersTest`, `PipelineLatencyBench`) are plain `assert`/`iostream` mains. See [Testing](#testing).
-
-**What is *not* claimed here:** no latency figure (single-digit millisecond, sub-4ms, or otherwise), no dB noise-reduction figure, and no MOS (Mean Opinion Score) comparison is backed by a committed benchmark result in this repository. `tests/bench_pipeline_latency.cpp` exists and computes real p50/p99 latency against a 10ms budget, but its output has not been committed anywhere. Where such numbers appear in `docs/en/adr/001-model-selection.md` or `docs/en/WHITEPAPER.md`, treat them as figures carried over from the DeepFilterNet3 research literature or as design targets, not as first-party measurements of this codebase.
-
-## Testing
-
-```bash
-cd build
-ctest --output-on-failure
-```
-
-The 14 tests cover the UI manager, the async audio pipeline, the audio stream buffer, telemetry, noise suppression, two end-to-end pipeline tests (loopback and sample-file based), GPU/CPU backend parity, SYCL device discovery, the GPU FFI bridge, SYCL-kernel-vs-baseline correctness (MSE < 1e-13), NN-layer load/inference, and the pipeline-latency benchmark itself.
-
-Most of the SYCL/GPU-path tests require a physical Intel Arc GPU to run; they are not designed to be meaningful on CPU-only or non-Intel hardware. **There is no CI workflow for this project.** No `.github/workflows` directory exists anywhere in the SilenceArc-owned tree — the only GitHub Actions workflows present in the repository belong to the vendored, upstream `DeepFilterNet/.github/`, which builds and tests the upstream Rust/Python project, not SilenceArc. Every test above runs locally, on demand, on Arc-equipped hardware.
-
-## Project layout
-
-```
-├── docs/                 # Bilingual docs: docs/en/ (English, source of truth) + docs/pt-BR/ (Português)
-├── include/silence_arc/
-│   ├── domain/           # INoiseSuppressor and other technology-agnostic contracts
-│   └── infrastructure/   # SYCL, oneDNN, miniaudio implementations
-├── src/                  # Implementation files (main.cpp, infrastructure/*)
-├── models/df3_weights/   # 133 exported DeepFilterNet3 weight tensors + metadata
-├── scripts/              # export_df3_weights.py and other build/export tooling
-├── tests/                # The 14 CTest-registered executables + sample audio
-├── DeepFilterNet/        # Vendored (not a git submodule), locally-modified Rikorose/DeepFilterNet
-└── third_party/          # Vendored miniaudio.h; imgui is FetchContent-vendored, not committed here
-```
-
-`conductor/` (task-tracking specs and plans) and `gemini.md` (an AI-agent operating manual, in Portuguese) are internal engineering-process artifacts from how this project was built, not user- or contributor-facing documentation. They're left in place as-is.
-
-## Known limitations
-
-- **`df.dll` / `df.dll.lib` are committed binaries** (≈18.7 MB) at the repository root, not just build output. The build system copies them into `build/` automatically (see Quickstart), so a fresh clone builds and runs without a Rust toolchain — but committing a prebuilt binary is a repository-hygiene issue, not a design goal. Rebuilding it from `DeepFilterNet/` requires Rust and is the intended path if you modify the model logic.
-- **No tagged releases.** `git tag` is empty and `CMakeLists.txt` does not set a project version.
-- **No hosted CI.** See [Testing](#testing).
-- **Alpha maturity.** GPU-path correctness has been validated by the test suite above on the author's hardware; it has not been through the kind of multi-device, multi-driver validation a production release would need.
-
-## Roadmap
-
-Phases 1 and 2 of the SYCL/oneDNN port are complete: a build environment with a working SYCL toolchain, a lightweight test harness for GPU code (replacing GTest where GTest doesn't fit), and STFT/ISTFT/deep-filtering DSP kernels validated against a numerical baseline.
-
-Phase 3 (GPU neural-network porting) is open:
-
-- Map the remaining DeepFilterNet3 layers (convolutions, GRU/linear) to oneDNN primitives beyond what's already implemented.
-- Finish porting the ERB and DF decoders to run entirely on GPU.
-- Validate full GPU inference against the Rust/`tract` CPU baseline.
-- Optimize data flow and batching once correctness is established.
-
-See [docs/en/ROADMAP.md](./docs/en/ROADMAP.md) for the task-by-task history behind this summary, including a correction to a stale file reference carried over from an earlier internal tracker.
-
-## Documentation
-
-[docs/README.md](./docs/README.md) is the bilingual documentation index (English/`docs/en/` and Português/`docs/pt-BR/`, same filenames and structure in both). Direct links to the English tree:
-
-- [docs/en/ARCHITECTURE.md](./docs/en/ARCHITECTURE.md) — system architecture and data-flow diagram
-- [docs/en/ENGINE.md](./docs/en/ENGINE.md) — SYCL/oneDNN inference engine internals
-- [docs/en/PHILOSOPHY.md](./docs/en/PHILOSOPHY.md) — design rationale for bypassing OpenVINO/ONNX Runtime
-- [docs/en/SETUP.md](./docs/en/SETUP.md) — full build & environment setup
-- [docs/en/USAGE.md](./docs/en/USAGE.md) — end-user guide
-- [docs/en/ROADMAP.md](./docs/en/ROADMAP.md) — phase-by-phase engineering roadmap
-- [docs/en/adr/001-model-selection.md](./docs/en/adr/001-model-selection.md) — ADR: DeepFilterNet3 vs RNNoise
-- [docs/en/adr/002-two-tier-noise-suppression-abstraction.md](./docs/en/adr/002-two-tier-noise-suppression-abstraction.md) — ADR: the two-tier backend abstraction
-- [docs/en/WHITEPAPER.md](./docs/en/WHITEPAPER.md) — project whitepaper
-
-## Contributing
-
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for build prerequisites, the test workflow, and pull request expectations. Please also read [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md). To report a security issue, see [SECURITY.md](./SECURITY.md) rather than opening a public issue.
+See [docs/BENCHMARKS.md](./docs/BENCHMARKS.md) and [STATE.md](./STATE.md) for full details.
 
 ## License
 
-SilenceArc itself is licensed under the [Apache License 2.0](./LICENSE).
-
-The vendored `DeepFilterNet/` workspace (Rikorose/DeepFilterNet, locally modified) carries its own upstream licensing — `DeepFilterNet/LICENSE-APACHE` and `DeepFilterNet/LICENSE-MIT` — and its own upstream documentation, CI, and tooling config, none of which is altered here. `third_party/miniaudio/miniaudio.h` is vendored under its own dual Public Domain / MIT-No-Attribution license, stated in the file itself.
-
-## Author
-
-**Fellype Melo** — [github.com/FellypeMelo](https://github.com/FellypeMelo)
+Apache License 2.0 — see [LICENSE](./LICENSE). Vendored `DeepFilterNet/` and `third_party/miniaudio/` carry their respective upstream licenses.

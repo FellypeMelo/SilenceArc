@@ -1,14 +1,5 @@
-// Real end-to-end latency benchmark for the SYCL/oneDNN noise-suppression
-// pipeline. Drives the actual sycl_process() hot path (STFT -> features -> NN ->
-// filter -> ISTFT) over many synthetic frames and reports the per-frame wall
-// clock percentiles.
-//
-// This is the "minimum performance impact" proof point: capture the baseline
-// here BEFORE the hot-path refactor (removing redundant .wait() syncs, moving the
-// EMA normalisation onto the device, fusing kernels), then re-run afterwards.
-//
-// The frame budget for a 480-sample hop at 48 kHz is 10 ms; p99 must stay under
-// that hard ceiling or the pipeline cannot keep up with real-time audio.
+#include "silence_arc/sycl_engine.h"
+#include "silence_arc/gpu_telemetry.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -16,88 +7,62 @@
 #include <numeric>
 #include <vector>
 
-extern "C" {
-    bool sycl_init();
-    void sycl_process(const float* input, float* output, size_t size);
-    void sycl_reset();
-}
+using silence_arc::infra::GpuTelemetry;
+using silence_arc::infra::SyclEngine;
 
 namespace {
-constexpr size_t kHop = 480;
-constexpr double kSampleRate = 48000.0;
+constexpr size_t kHop = SyclEngine::kHop;
 constexpr double kPi = 3.14159265358979323846;
-
-double Pct(const std::vector<double>& sorted, double p) {
-    if (sorted.empty()) return 0.0;
-    size_t idx = static_cast<size_t>(p * (sorted.size() - 1));
-    return sorted[idx];
-}
-}  // namespace
+double Pct(const std::vector<double>& s, double p) { return s.empty() ? 0.0 : s[static_cast<size_t>(p * (s.size() - 1))]; }
+} // namespace
 
 int main() {
-    if (!sycl_init()) {
-        // No SYCL device (e.g. CI without an Arc GPU): skip, don't fail the suite.
-        std::printf("[BENCH] No SYCL device available -- skipping latency benchmark.\n");
+    SyclEngine eng;
+    if (!eng.Init()) {
+        std::printf("[BENCH] No SYCL device -- skipping.\n");
         return 0;
     }
-
-    // A discrete Arc GPU ramps its power/clock state over the first few SECONDS,
-    // not the first few frames -- a fixed short warmup measures the cold ramp, not
-    // steady state. The production pipeline runs continuously, so steady-state p99
-    // is the real-time metric that matters. Warm until BOTH a minimum frame count
-    // and a minimum wall-clock budget are met so the GPU has reached steady clocks
-    // regardless of how fast this particular host schedules the frames.
-    const int warmup_min_frames = 2000;
-    const double warmup_min_ms = 3000.0;
-    const int measured = 10000;
-
+    GpuTelemetry tel(eng.device());
     std::vector<float> in(kHop), out(kHop);
-    auto fill = [&](long long frame) {
+    auto fill = [&](long long f) {
         for (size_t i = 0; i < kHop; ++i) {
-            double t = static_cast<double>(frame * static_cast<long long>(kHop) + i) / kSampleRate;
-            // Speech-ish: a couple of formant tones plus a little broadband noise.
+            double t = static_cast<double>(f * static_cast<long long>(kHop) + i) / 48000.0;
             in[i] = static_cast<float>(0.3 * std::sin(2 * kPi * 220.0 * t) +
                                        0.2 * std::sin(2 * kPi * 700.0 * t) +
                                        0.1 * std::sin(2 * kPi * 2500.0 * t));
         }
     };
 
-    sycl_reset();
-    {
-        auto warm_start = std::chrono::high_resolution_clock::now();
-        int f = 0;
-        for (;;) {
-            fill(f);
-            sycl_process(in.data(), out.data(), kHop);
-            ++f;
-            double elapsed = std::chrono::duration<double, std::milli>(
-                std::chrono::high_resolution_clock::now() - warm_start).count();
-            if (f >= warmup_min_frames && elapsed >= warmup_min_ms) break;
-        }
+    eng.Reset();
+    auto ws = std::chrono::high_resolution_clock::now();
+    long long wf = 0;
+    while (wf < 2000 || std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ws).count() < 3000.0) {
+        fill(wf++); eng.ProcessFrame(in.data(), out.data());
     }
-    const int warmup = warmup_min_frames;
 
+    constexpr int kMeasured = 10000;
     std::vector<double> lat;
-    lat.reserve(measured);
-    for (int f = 0; f < measured; ++f) {
-        fill(warmup + f);
+    lat.reserve(kMeasured);
+    for (int f = 0; f < kMeasured; ++f) {
+        fill(wf + f);
         auto t0 = std::chrono::high_resolution_clock::now();
-        sycl_process(in.data(), out.data(), kHop);
-        auto t1 = std::chrono::high_resolution_clock::now();
-        lat.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        eng.ProcessFrame(in.data(), out.data());
+        lat.push_back(std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count());
     }
 
     double avg = std::accumulate(lat.begin(), lat.end(), 0.0) / lat.size();
     std::sort(lat.begin(), lat.end());
     double p50 = Pct(lat, 0.50), p90 = Pct(lat, 0.90), p99 = Pct(lat, 0.99), mx = lat.back();
+    float vram = tel.ReadVramMbNow();
+    double rtf = avg / 10.0;
 
-    std::printf("[BENCH] frames=%d  avg=%.3f ms  p50=%.3f  p90=%.3f  p99=%.3f  max=%.3f ms\n",
-                measured, avg, p50, p90, p99, mx);
+    std::printf("[BENCH] backend=%s fp16=%d graph=%d frames=%d avg=%.3f ms p50=%.3f p90=%.3f p99=%.3f max=%.3f ms RTF=%.4f vram=%.1f MB\n",
+                eng.backend_name().c_str(), eng.is_fp16_active() ? 1 : 0, eng.is_graph_active() ? 1 : 0,
+                kMeasured, avg, p50, p90, p99, mx, rtf, vram);
 
     if (p99 > 10.0) {
-        std::printf("[BENCH] FAIL: p99 %.3f ms exceeds the 10 ms real-time frame budget.\n", p99);
+        std::printf("[BENCH] FAIL: p99 %.3f ms exceeds 10 ms real-time budget.\n", p99);
         return 1;
     }
-    std::printf("[BENCH] OK: p99 within real-time budget.\n");
     return 0;
 }

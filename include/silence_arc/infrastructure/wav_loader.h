@@ -1,100 +1,79 @@
-#ifndef SILENCE_ARC_INFRASTRUCTURE_WAV_LOADER_H_
-#define SILENCE_ARC_INFRASTRUCTURE_WAV_LOADER_H_
-
+#pragma once
+#include <algorithm>
+#include <cstdint>
+#include <fstream>
 #include <string>
 #include <vector>
-#include <fstream>
-#include <cstdint>
 
-namespace silence_arc {
-namespace infrastructure {
+namespace silence_arc::infrastructure {
 
 struct WavData {
-    uint32_t sample_rate;
-    uint16_t num_channels;
-    uint16_t bits_per_sample;
+    uint32_t sample_rate = 0;
+    uint16_t num_channels = 0;
+    uint16_t bits_per_sample = 0;
     std::vector<float> samples;
 };
 
 class WavLoader {
 public:
-    static bool Load(const std::string& file_path, WavData& out_data) {
-        std::ifstream file(file_path, std::ios::binary);
-        if (!file.is_open()) return false;
-
-        char header[44];
-        if (!file.read(header, 44)) return false;
-
-        // Simple RIFF WAV header parsing
-        if (std::string(header, 4) != "RIFF" || std::string(header + 8, 4) != "WAVE") return false;
-
-        out_data.num_channels = *reinterpret_cast<uint16_t*>(header + 22);
-        out_data.sample_rate = *reinterpret_cast<uint32_t*>(header + 24);
-        out_data.bits_per_sample = *reinterpret_cast<uint16_t*>(header + 34);
-        uint32_t data_size = *reinterpret_cast<uint32_t*>(header + 40);
-
-        if (out_data.bits_per_sample != 16) return false; // Only support 16-bit PCM for now
-
-        std::vector<int16_t> raw_samples(data_size / 2);
-        if (!file.read(reinterpret_cast<char*>(raw_samples.data()), data_size)) return false;
-
-        // Downmix to mono if stereo or more
-        size_t frames = raw_samples.size() / out_data.num_channels;
-        out_data.samples.resize(frames);
-        
-        for (size_t i = 0; i < frames; ++i) {
-            float sum = 0.0f;
-            for (size_t ch = 0; ch < out_data.num_channels; ++ch) {
-                sum += raw_samples[i * out_data.num_channels + ch] / 32768.0f;
+    static bool Load(const std::string& path, WavData& out) {
+        std::ifstream f(path, std::ios::binary);
+        char h[12];
+        if (!f || !f.read(h, 12) || std::string(h, 4) != "RIFF" || std::string(h + 8, 4) != "WAVE") return false;
+        out.num_channels = 0;
+        out.sample_rate = 0;
+        out.bits_per_sample = 0;
+        out.samples.clear();
+        char ch[8];
+        while (f.read(ch, 8)) {
+            uint32_t sz = *reinterpret_cast<uint32_t*>(ch + 4);
+            std::string id(ch, 4);
+            if (id == "fmt " && sz >= 16) {
+                char fmt[16];
+                if (!f.read(fmt, 16)) return false;
+                out.num_channels = *reinterpret_cast<uint16_t*>(fmt + 2);
+                out.sample_rate = *reinterpret_cast<uint32_t*>(fmt + 4);
+                out.bits_per_sample = *reinterpret_cast<uint16_t*>(fmt + 14);
+                if (sz > 16) f.seekg(static_cast<std::streamoff>((sz - 16) + (sz & 1)), std::ios::cur);
+            } else if (id == "data") {
+                if (out.bits_per_sample != 16 || out.num_channels == 0) return false;
+                std::vector<int16_t> raw(sz / 2);
+                if (!f.read(reinterpret_cast<char*>(raw.data()), sz)) return false;
+                size_t frames = raw.size() / out.num_channels;
+                out.samples.resize(frames);
+                for (size_t i = 0; i < frames; ++i) {
+                    float sum = 0.0f;
+                    for (size_t c = 0; c < out.num_channels; ++c) sum += raw[i * out.num_channels + c] / 32768.0f;
+                    out.samples[i] = sum / out.num_channels;
+                }
+                out.num_channels = 1;
+                break;
+            } else {
+                f.seekg(static_cast<std::streamoff>(sz + (sz & 1)), std::ios::cur);
             }
-            out_data.samples[i] = sum / out_data.num_channels;
         }
-        
-        // Ensure state reflects mono
-        out_data.num_channels = 1;
-
-        return true;
+        return out.bits_per_sample == 16 && out.num_channels > 0 && !out.samples.empty();
     }
 };
 
 class WavWriter {
 public:
-    static bool Save(const std::string& file_path, const WavData& data) {
-        std::ofstream file(file_path, std::ios::binary);
-        if (!file.is_open()) return false;
-
-        uint32_t data_size = static_cast<uint32_t>(data.samples.size() * 2);
-        uint32_t file_size = 36 + data_size;
-
-        file.write("RIFF", 4);
-        file.write(reinterpret_cast<const char*>(&file_size), 4);
-        file.write("WAVE", 4);
-        file.write("fmt ", 4);
-        uint32_t fmt_size = 16;
-        file.write(reinterpret_cast<const char*>(&fmt_size), 4);
-        uint16_t audio_format = 1; // PCM
-        file.write(reinterpret_cast<const char*>(&audio_format), 2);
-        file.write(reinterpret_cast<const char*>(&data.num_channels), 2);
-        file.write(reinterpret_cast<const char*>(&data.sample_rate), 4);
-        uint32_t byte_rate = data.sample_rate * data.num_channels * 2;
-        file.write(reinterpret_cast<const char*>(&byte_rate), 4);
-        uint16_t block_align = data.num_channels * 2;
-        file.write(reinterpret_cast<const char*>(&block_align), 2);
-        uint16_t bits_per_sample = 16;
-        file.write(reinterpret_cast<const char*>(&bits_per_sample), 2);
-        file.write("data", 4);
-        file.write(reinterpret_cast<const char*>(&data_size), 4);
-
-        for (float sample : data.samples) {
-            int16_t val = static_cast<int16_t>(std::max(-1.0f, std::min(1.0f, sample)) * 32767.0f);
-            file.write(reinterpret_cast<const char*>(&val), 2);
+    static bool Save(const std::string& path, const WavData& d) {
+        std::ofstream f(path, std::ios::binary);
+        if (!f) return false;
+        uint32_t dsz = static_cast<uint32_t>(d.samples.size() * 2), fsz = 36 + dsz, fmtsz = 16;
+        uint16_t fmt = 1, ba = d.num_channels * 2, bps = 16;
+        uint32_t br = d.sample_rate * ba;
+        f.write("RIFF", 4); f.write(reinterpret_cast<char*>(&fsz), 4); f.write("WAVEfmt ", 8);
+        f.write(reinterpret_cast<char*>(&fmtsz), 4); f.write(reinterpret_cast<char*>(&fmt), 2);
+        f.write(reinterpret_cast<const char*>(&d.num_channels), 2); f.write(reinterpret_cast<const char*>(&d.sample_rate), 4);
+        f.write(reinterpret_cast<char*>(&br), 4); f.write(reinterpret_cast<char*>(&ba), 2);
+        f.write(reinterpret_cast<char*>(&bps), 2); f.write("data", 4); f.write(reinterpret_cast<char*>(&dsz), 4);
+        for (float s : d.samples) {
+            int16_t v = static_cast<int16_t>(std::clamp(s, -1.0f, 1.0f) * 32767.0f);
+            f.write(reinterpret_cast<char*>(&v), 2);
         }
-
         return true;
     }
 };
-
-} // namespace infrastructure
-} // namespace silence_arc
-
-#endif // SILENCE_ARC_INFRASTRUCTURE_WAV_LOADER_H_
+} // namespace silence_arc::infrastructure

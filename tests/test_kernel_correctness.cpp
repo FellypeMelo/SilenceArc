@@ -1,89 +1,63 @@
-// Golden-output characterization test for the SYCL/oneDNN pipeline.
-//
-// (The previous version asserted MSE < 1e-4 on a synthetic two-tone signal --
-//  an invalid oracle: DeepFilterNet3 legitimately suppresses pure tones, so no
-//  correct implementation preserves them. Real-speech quality now lives in
-//  test_backend_parity.cpp.)
-//
-// This test pins the SYCL output on a fixed clean-speech input to a golden
-// capture so the hot-path refactor (removing redundant waits, moving the EMA
-// normalisation onto the device, fusing kernels) can be proven output-preserving:
-// removing a wait on an in-order queue must not change a single sample.
-//
-// Behaviour:
-//   * No golden present (or SA_REGEN_GOLDEN set) -> capture the current output as
-//     the golden and pass. Run this once to establish the baseline before the
-//     refactor.
-//   * Golden present -> re-run and assert the output matches within a tight
-//     tolerance. A load-bearing wait removed by mistake will trip this.
-//
-// The golden is hardware/driver specific (captured on the dev GPU); the test
-// skips when no SYCL device is available.
 #include "sycl_test_harness.h"
-
+#include "silence_arc/sycl_engine.h"
 #include "silence_arc/infrastructure/wav_loader.h"
-
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <string>
 #include <vector>
 
 using namespace silence_arc::test;
+using silence_arc::infra::SyclEngine;
 using silence_arc::infrastructure::WavData;
 using silence_arc::infrastructure::WavLoader;
 
-extern "C" {
-    bool sycl_init();
-    void sycl_process(const float* input, float* output, size_t size);
-    void sycl_reset();
-}
-
 namespace {
-constexpr size_t kHop = 480;
-
+constexpr size_t kHop = SyclEngine::kHop;
 std::filesystem::path RepoRoot() {
     auto p = std::filesystem::current_path();
-    if (p.filename() == "build") p = p.parent_path();
-    return p;
+    return p.filename() == "build" ? p.parent_path() : p;
 }
-
-std::filesystem::path GoldenPath() {
-    return RepoRoot() / "tests" / "samples" / "No-Noise_sycl_golden.bin";
+bool env_set(const char* name) {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    const char* v = std::getenv(name);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+    return v && v[0] != '\0' && v[0] != '0';
 }
-}  // namespace
+} // namespace
 
 void test_sycl_golden_output() {
-    SA_ASSERT(sycl_init(), "SYCL init failed");
+    SyclEngine eng;
+    SA_ASSERT(eng.Init(), "SyclEngine init failed");
+    eng.SetProQualityMode(false); // Compare raw DF3 math against pre-refactor golden
 
     WavData clean;
     SA_ASSERT(WavLoader::Load((RepoRoot() / "tests" / "samples" / "No-Noise.wav").string(), clean),
               "Could not load No-Noise.wav");
 
     std::vector<float> out(clean.samples.size(), 0.0f);
-    sycl_reset();
-    for (size_t i = 0; i + kHop <= clean.samples.size(); i += kHop) {
-        sycl_process(&clean.samples[i], &out[i], kHop);
-    }
+    eng.Reset();
+    for (size_t i = 0; i + kHop <= clean.samples.size(); i += kHop)
+        eng.ProcessFrame(&clean.samples[i], &out[i]);
 
-    const auto golden_path = GoldenPath();
-    const bool regen = std::getenv("SA_REGEN_GOLDEN") != nullptr;
+    auto golden_path = RepoRoot() / "tests" / "samples" / "No-Noise_sycl_golden.bin";
     std::ifstream gin(golden_path, std::ios::binary);
-
-    if (regen || !gin) {
+    if (env_set("SA_REGEN_GOLDEN") || !gin) {
         std::ofstream gout(golden_path, std::ios::binary);
-        gout.write(reinterpret_cast<const char*>(out.data()), out.size() * sizeof(float));
-        std::cout << "[GOLDEN] Captured baseline (" << out.size() << " samples) to "
-                  << golden_path.string() << std::endl;
+        gout.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size() * 4));
+        std::cout << "[GOLDEN] Captured " << out.size() << " samples." << std::endl;
         return;
     }
 
     std::vector<float> golden(out.size());
-    gin.read(reinterpret_cast<char*>(golden.data()), golden.size() * sizeof(float));
-    SA_ASSERT(gin.gcount() == static_cast<std::streamsize>(golden.size() * sizeof(float)),
-              "Golden size mismatch -- regenerate with SA_REGEN_GOLDEN=1");
+    gin.read(reinterpret_cast<char*>(golden.data()), static_cast<std::streamsize>(golden.size() * 4));
+    SA_ASSERT(gin.gcount() == static_cast<std::streamsize>(golden.size() * 4), "Golden size mismatch");
 
     double max_abs = 0.0, sse = 0.0;
     for (size_t i = 0; i < out.size(); ++i) {
@@ -92,11 +66,15 @@ void test_sycl_golden_output() {
         sse += d * d;
     }
     double rmse = std::sqrt(sse / out.size());
-    std::cout << "[GOLDEN] max_abs_diff=" << max_abs << " rmse=" << rmse << std::endl;
+    std::cout << "[GOLDEN] fp16=" << eng.is_fp16_active()
+              << " graph=" << eng.is_graph_active()
+              << " max_abs_diff=" << max_abs << " rmse=" << rmse << std::endl;
 
-    // In-order-queue wait removal must be exactly output-preserving; the
-    // device-EMA/fusion work may introduce only last-bit rounding noise.
-    SA_ASSERT(max_abs < 1e-4, "SYCL output diverged from golden (a wait may have been load-bearing)");
+    if (eng.is_fp16_active()) {
+        SA_ASSERT(rmse < 5e-3, "FP16 output diverged beyond RMSE 5e-3 from FP32 golden");
+    } else {
+        SA_ASSERT(max_abs < 1e-4, "FP32 output diverged from golden");
+    }
 }
 
 int main() {
